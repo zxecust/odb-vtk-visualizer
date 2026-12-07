@@ -400,11 +400,26 @@ class AssemblyDisplayController:
                 values.SetName(scalars.GetName() or "field")
                 entry["geometry"].GetPointData().SetScalars(values)
             entry["scalar_key"] = scalar_key
+        color_name = base_mapper.GetArrayName()
+        colors = dataset.GetPointData().GetArray(color_name) if color_name else None
+        color_key = (colors.GetAddressAsString(""), colors.GetMTime()) if colors else None
+        if color_key != entry.get("color_key"):
+            if colors is not None:
+                subset = numpy_to_vtk(vtk_to_numpy(colors)[entry["point_ids"]], deep=True)
+                subset.SetName(color_name)
+                entry["geometry"].GetPointData().AddArray(subset)
+            elif color_name:
+                entry["geometry"].GetPointData().RemoveArray(color_name)
+            entry["color_key"] = color_key
         actor = self._surface(entry)
         actor.GetProperty().DeepCopy(base_actor.GetProperty())
         mapper = actor.GetMapper()
         mapper.SetLookupTable(base_mapper.GetLookupTable())
         mapper.SetScalarRange(*base_mapper.GetScalarRange())
+        mapper.SetScalarMode(base_mapper.GetScalarMode())
+        mapper.SetColorMode(base_mapper.GetColorMode())
+        if color_name:
+            mapper.SelectColorArray(color_name)
         mapper.SetScalarVisibility(
             base_mapper.GetScalarVisibility() and scalars is not None)
         actor.SetVisibility(actor.GetProperty().GetOpacity() > 1.0e-6)
@@ -2194,6 +2209,131 @@ def make_wireframe_actor(grid):
     prop.LightingOff()
     actor.SetVisibility(False)
     return mapper, actor
+
+
+class ColorRangeDialog(QtWidgets.QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.owner = parent
+        self.setWindowTitle("色标范围")
+        self.setMinimumWidth(560)
+        layout = QtWidgets.QVBoxLayout(self)
+        note = QtWidgets.QLabel(
+            "自动范围使用全部帧的数据。FOM/ROM 共用范围；右侧误差云图独立设置。\n"
+            "设置仅影响显示，不改变物理场、误差计算或热点判断。", self
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.editors = {}
+        tabs = QtWidgets.QTabWidget(self)
+        data_ranges = parent._current_color_data_ranges()
+        for scope, title in (("shared", "FOM / ROM"), ("error", "右侧误差云图")):
+            page = QtWidgets.QWidget(self)
+            form = QtWidgets.QFormLayout(page)
+            data_range = data_ranges.get(scope)
+            form.addRow("数据范围（全部帧）：", QtWidgets.QLabel(
+                "当前无对应云图" if data_range is None else
+                f"{data_range[0]:.8g} ～ {data_range[1]:.8g}", page
+            ))
+            settings = parent.color_range_settings[scope]
+            editors = {}
+            for bound, label, index in (("lower", "范围下限：", 0), ("upper", "范围上限：", 1)):
+                row = QtWidgets.QHBoxLayout()
+                mode = QtWidgets.QComboBox(page)
+                mode.addItems(["自动", "手动"])
+                value = settings[bound]
+                mode.setCurrentIndex(0 if value is None else 1)
+                editor = QtWidgets.QLineEdit(page)
+                default = (data_range or (0.0, 1.0))[index]
+                editor.setText(format(default if value is None else value, ".17g"))
+                editor.setPlaceholderText("支持科学计数法，例如 1.5e3")
+                editor.setEnabled(value is not None)
+                mode.currentIndexChanged.connect(
+                    lambda selected, target=editor: target.setEnabled(selected == 1)
+                )
+                row.addWidget(mode)
+                row.addWidget(editor, 1)
+                form.addRow(label, row)
+                editors[bound] = (mode, editor)
+            for bound, label in (("above", "高于上限的颜色："), ("below", "低于下限的颜色：")):
+                row = QtWidgets.QHBoxLayout()
+                mode = QtWidgets.QComboBox(page)
+                mode.addItems(["色阶端点颜色", "自定义"])
+                color = settings[bound]
+                mode.setCurrentIndex(0 if color is None else 1)
+                button = QtWidgets.QPushButton(page)
+                self._set_button_color(button, color or (1.0, 1.0, 1.0))
+                button.setEnabled(color is not None)
+                mode.currentIndexChanged.connect(
+                    lambda selected, target=button: target.setEnabled(selected == 1)
+                )
+                button.clicked.connect(lambda checked=False, target=button: self._choose_color(target))
+                row.addWidget(mode)
+                row.addWidget(button, 1)
+                form.addRow(label, row)
+                editors[bound] = (mode, button)
+            self.editors[scope] = editors
+            tabs.addTab(page, title)
+        layout.addWidget(tabs)
+        hint = QtWidgets.QLabel(
+            "可只手动设置一端。若自动端与手动端交叉，将仅调整自动端以保持有效范围。\n"
+            "手动范围和自定义颜色会保留到再次修改；切帧、播放和更换配色不会重置。", self
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        buttons = QtWidgets.QDialogButtonBox(self)
+        buttons.addButton("恢复默认", QtWidgets.QDialogButtonBox.ResetRole).clicked.connect(self._reset)
+        buttons.addButton("应用", QtWidgets.QDialogButtonBox.ApplyRole).clicked.connect(self.apply_settings)
+        buttons.addButton("确定", QtWidgets.QDialogButtonBox.AcceptRole).clicked.connect(self._accept)
+        buttons.addButton("取消", QtWidgets.QDialogButtonBox.RejectRole).clicked.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _set_button_color(button, color):
+        qcolor = QtGui.QColor.fromRgbF(*color)
+        button.setProperty("range_color", tuple(color))
+        button.setText(qcolor.name())
+        swatch = QtGui.QPixmap(24, 16)
+        swatch.fill(qcolor)
+        button.setIcon(QtGui.QIcon(swatch))
+
+    def _choose_color(self, button):
+        color = QtWidgets.QColorDialog.getColor(
+            QtGui.QColor.fromRgbF(*button.property("range_color")), self, "选择超出范围的颜色"
+        )
+        if color.isValid():
+            self._set_button_color(button, (color.redF(), color.greenF(), color.blueF()))
+
+    def _reset(self):
+        for editors in self.editors.values():
+            for mode, _editor in editors.values():
+                mode.setCurrentIndex(0)
+
+    def apply_settings(self):
+        settings = {}
+        try:
+            for scope, editors in self.editors.items():
+                settings[scope] = {}
+                for name, (mode, editor) in editors.items():
+                    value = None
+                    if mode.currentIndex() == 1:
+                        if name in ("lower", "upper"):
+                            try:
+                                value = float(editor.text().strip())
+                            except ValueError:
+                                raise ValueError("请输入有效的手动上下限，可使用科学计数法，例如 1.5e3。")
+                        else:
+                            value = tuple(editor.property("range_color"))
+                    settings[scope][name] = value
+            self.owner.set_color_range_settings(settings)
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "色标范围无效", str(exc))
+            return False
+        return True
+
+    def _accept(self):
+        if self.apply_settings():
+            self.accept()
 
 
 class HotspotFilterDialog(QtWidgets.QDialog):
@@ -4172,6 +4312,10 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
 
         self.background_style = "abaqus"
         self.colormap_style = "rainbow"
+        self.color_range_settings = {
+            scope: {"lower": None, "upper": None, "below": None, "above": None}
+            for scope in ("shared", "error")
+        }
         self.grid_display_mode = "full"
         self.grid_visible = True
         self.hotspot_filter_enabled = False
@@ -4271,6 +4415,9 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         menu_lut = menu_vis.addMenu("色阶设置")
         menu_lut_continuous = menu_lut.addMenu("连续色阶")
         menu_lut_discrete = menu_lut.addMenu("离散色阶")
+        menu_lut.addSeparator()
+        color_range_action = menu_lut.addAction("色标范围")
+        color_range_action.triggered.connect(self.show_color_range_dialog)
         self.lut_group = QtWidgets.QActionGroup(self)
         self.lut_group.setExclusive(True)
 
@@ -4694,6 +4841,10 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         for output_index, table_index in enumerate(indices):
             red, green, blue, _alpha = lut.GetTableValue(int(table_index))
             luminance[output_index] = self._relative_luminance((red, green, blue))
+        if lut.GetUseBelowRangeColor():
+            luminance[arr < scalar_min] = self._relative_luminance(lut.GetBelowRangeColor())
+        if lut.GetUseAboveRangeColor():
+            luminance[arr > scalar_max] = self._relative_luminance(lut.GetAboveRangeColor())
         return luminance
 
     def _auto_wire_color_from_luminance(self, luminance):
@@ -5512,43 +5663,77 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
             return np.isclose(values, threshold, rtol=0.0, atol=tolerance)
         return values > threshold
 
-    def _apply_hotspot_lookup_tables(self, scalar_min, scalar_max, threshold):
+    def show_color_range_dialog(self):
+        dialog = ColorRangeDialog(self)
+        dialog.exec_()
+        dialog.deleteLater()
+
+    def _current_color_data_ranges(self):
+        """原始全帧数据范围；显示设置不得写回物理场元数据。"""
+        field = self.fields.get(self.current_field)
+        if field is None:
+            return {}
+        left_range = (field["vmin"], field["vmax"])
+        selected = self.combo_right.currentText()
+        if selected in self.error_fields:
+            error = self.error_fields[selected]
+            return {"shared": left_range, "error": (error["vmin"], error["vmax"])}
+        rom_key = self.current_field if self.current_field in self.rom_fields else self.rom_current_field
+        right = self.rom_fields.get(rom_key)
+        if right is not None:
+            left_range = (min(left_range[0], right["vmin"]), max(left_range[1], right["vmax"]))
+        return {"shared": left_range}
+
+    def set_color_range_settings(self, settings):
+        for scope in ("shared", "error"):
+            options = settings[scope]
+            lower, upper = options["lower"], options["upper"]
+            if any(value is not None and not np.isfinite(value) for value in (lower, upper)):
+                raise ValueError("手动上下限必须是有限数值，不能使用 NaN 或无穷大。")
+            if lower is not None and upper is not None and lower >= upper:
+                raise ValueError("手动范围下限必须小于上限。")
+            if ((upper is None and lower == np.finfo(float).max)
+                    or (lower is None and upper == -np.finfo(float).max)):
+                raise ValueError("该手动值无法配合自动端形成有效范围，请调整数值或同时设置另一端。")
+        self.color_range_settings = {scope: dict(options) for scope, options in settings.items()}
         self._lookup_table_cache_key = None
-        base_lut = create_colormap_lut(self.colormap_style)
-        base_lut.SetRange(scalar_min, scalar_max)
-        base_lut.Build()
-        table_size = base_lut.GetNumberOfTableValues()
-        filtered_opacity = 1.0 - self.filtered_transparency / 100.0
-        sample_values = np.linspace(scalar_min, scalar_max, table_size)
-        keep_mask = self._filter_keep_mask(sample_values, threshold)
-        for index in range(table_size):
-            red, green, blue, _alpha = base_lut.GetTableValue(index)
-            alpha = 1.0 if keep_mask[index] else filtered_opacity
-            base_lut.SetTableValue(index, red, green, blue, alpha)
-        base_lut.Build()
-        self._install_lookup_table_pair(base_lut, scalar_min, scalar_max)
+        self.update_both_views()
+
+    def _display_scalar_range(self, data_range, scope="shared", nonnegative=False):
+        options = self.color_range_settings[scope]
+        lower, upper = options["lower"], options["upper"]
+        if lower is None and upper is None:
+            return self._safe_scalar_range(*data_range, nonnegative=nonnegative)
+        scalar_min = float(data_range[0] if lower is None else lower)
+        scalar_max = float(data_range[1] if upper is None else upper)
+        # 单端手动值可落在全部数据之外；只扩展自动端，始终保留手动值。
+        if scalar_min >= scalar_max:
+            fixed = scalar_max if lower is None else scalar_min
+            eps = max(abs(fixed) * 1.0e-6, 1.0e-6)
+            if lower is None:
+                scalar_min = fixed - eps
+                if not np.isfinite(scalar_min):
+                    scalar_min = float(np.nextafter(fixed, -np.inf))
+            else:
+                scalar_max = fixed + eps
+                if not np.isfinite(scalar_max):
+                    scalar_max = float(np.nextafter(fixed, np.inf))
+        return scalar_min, scalar_max
 
     def _apply_opaque_lookup_tables(self, scalar_min, scalar_max):
-        cache_key = ("opaque", self.colormap_style, float(scalar_min), float(scalar_max))
+        options = self.color_range_settings["shared"]
+        cache_key = ("opaque", self.colormap_style, float(scalar_min), float(scalar_max),
+                     options["below"], options["above"])
         if self._lookup_table_cache_key == cache_key:
             return
-        base_lut = create_colormap_lut(self.colormap_style)
-        base_lut.SetRange(scalar_min, scalar_max)
-        base_lut.Build()
+        base_lut = self._make_view_lut(scalar_min, scalar_max)
         self._install_lookup_table_pair(base_lut, scalar_min, scalar_max)
         self._lookup_table_cache_key = cache_key
 
     def _install_lookup_table_pair(self, source_lut, scalar_min, scalar_max):
-        lut_left = vtk.vtkLookupTable()
-        lut_right = vtk.vtkLookupTable()
-        lut_left.DeepCopy(source_lut)
-        lut_right.DeepCopy(source_lut)
-        lut_left.SetRange(scalar_min, scalar_max)
-        lut_right.SetRange(scalar_min, scalar_max)
-        lut_left.Modified()
-        lut_right.Modified()
-        self.lut_left = lut_left
-        self.lut_right = lut_right
+        # vtkLookupTable.DeepCopy 不完整复制超限颜色及开关，分别构造两侧色表。
+        self.lut_left = source_lut
+        self.lut_right = self._make_view_lut(scalar_min, scalar_max)
 
         for mapper, lut in (
             (getattr(self, "mapper_l", None), self.lut_left),
@@ -5589,29 +5774,26 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
             return scalar_min - eps, scalar_max + eps
         return scalar_min, scalar_max
 
-    def _make_view_lut(self, scalar_min, scalar_max, values=None):
+    def _make_view_lut(self, scalar_min, scalar_max, scope="shared"):
         lut = create_colormap_lut(self.colormap_style)
         lut.SetRange(scalar_min, scalar_max)
         lut.SetNanColor(0.6, 0.6, 0.6, 0.0)
-        if self.hotspot_filter_enabled and values is not None:
-            threshold = self._current_filter_threshold(values)
-            opacity = 1.0 - self.filtered_transparency / 100.0
-            samples = np.linspace(scalar_min, scalar_max, lut.GetNumberOfTableValues())
-            keep_mask = self._filter_keep_mask(samples, threshold)
-            for index, keep in enumerate(keep_mask):
-                red, green, blue, _alpha = lut.GetTableValue(index)
-                lut.SetTableValue(index, red, green, blue, 1.0 if keep else opacity)
+        options = self.color_range_settings[scope]
+        below = options["below"] or lut.GetTableValue(0)[:3]
+        above = options["above"] or lut.GetTableValue(lut.GetNumberOfTableValues() - 1)[:3]
+        lut.SetBelowRangeColor(*below, 1.0)
+        lut.SetAboveRangeColor(*above, 1.0)
+        lut.UseBelowRangeColorOn()
+        lut.UseAboveRangeColorOn()
         lut.Build()
         return lut
 
-    def _install_independent_lookup_tables(
-        self, left_range, right_range, left_values=None, right_values=None
-    ):
+    def _install_independent_lookup_tables(self, left_range, right_range):
         self._lookup_table_cache_key = None
         left_min, left_max = left_range
         right_min, right_max = right_range
-        self.lut_left = self._make_view_lut(left_min, left_max, left_values)
-        self.lut_right = self._make_view_lut(right_min, right_max, right_values)
+        self.lut_left = self._make_view_lut(left_min, left_max)
+        self.lut_right = self._make_view_lut(right_min, right_max, "error")
         for mapper, lut, scalar_range in (
             (self.mapper_l, self.lut_left, left_range),
             (self.mapper_r, self.lut_right, right_range),
@@ -5635,6 +5817,46 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
                 mapper.ScalarVisibilityOn()
                 mapper.Modified()
         self._apply_rotational_surface_opacity()
+
+    def _apply_point_display_colors(self, side, threshold=None):
+        """保留真实标量供查询，热点透明度独立于色标的饱和颜色。"""
+        grid = getattr(self, "grid_" + side)
+        scalars = grid.GetPointData().GetScalars()
+        lut = self.lut_left if side == "l" else self.lut_right
+        colors = None
+        if self.hotspot_filter_enabled and scalars is not None:
+            colors = lut.MapScalars(scalars, vtk.VTK_COLOR_MODE_MAP_SCALARS, 0)
+            colors.SetName("_VTKDisplayRGBA")
+            rgba = vtk_to_numpy(colors)
+            values = vtk_to_numpy(scalars)
+            keep = self._filter_keep_mask(values, threshold)
+            rgba[~keep, 3] = int(round(255 * (1.0 - self.filtered_transparency / 100.0)))
+            rgba[~np.isfinite(values), 3] = 0
+            colors.Modified()
+        for dataset in (grid, getattr(self, "cap_grid_" + side),
+                        getattr(self, "rotational_side_grid_" + side)):
+            if dataset is None:
+                continue
+            # 旋转外表面与主体共用节点顺序，装配显示也需读取同一份标量和颜色。
+            self._set_dataset_point_scalars(dataset, scalars)
+            if colors is None:
+                dataset.GetPointData().RemoveArray("_VTKDisplayRGBA")
+            else:
+                dataset.GetPointData().AddArray(colors)
+        for mapper in (getattr(self, "mapper_" + side), getattr(self, "cap_mapper_" + side)):
+            if mapper is None:
+                continue
+            mapper.SetLookupTable(lut)
+            mapper.SetScalarRange(*lut.GetRange())
+            if colors is None:
+                mapper.SetScalarModeToUsePointData()
+                mapper.SetColorModeToMapScalars()
+            else:
+                mapper.SetScalarModeToUsePointFieldData()
+                mapper.SelectColorArray("_VTKDisplayRGBA")
+                mapper.SetColorModeToDirectScalars()
+            mapper.SetScalarVisibility(scalars is not None)
+            mapper.Modified()
 
     def show_rotational_transparency_dialog(self):
         if self.rotational_transparency_dialog is None:
@@ -6401,6 +6623,9 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         self._apply_colormap_style(style)
 
     def _apply_colormap_style(self, style):
+        if self.current_field in self.fields:
+            self.update_both_views()
+            return
         new_lut = create_colormap_lut(style)
 
         self.lut_left.DeepCopy(new_lut)
@@ -6419,10 +6644,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         if hasattr(self, "scalarbar_r"):
             self.scalarbar_r.SetLookupTable(self.lut_right)
 
-        if self.hotspot_filter_enabled and self.current_field in self.fields:
-            self.update_both_views()
-        else:
-            self.safe_render_both()
+        self.safe_render_both()
 
     def _init_vtk(self):
         self.ren_l = vtk.vtkRenderer()
@@ -7017,16 +7239,11 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         else:
             self.scalarbar_r.SetTitle("ROM")
 
-        left_min, left_max = field["vmin"], field["vmax"]
+        data_ranges = self._current_color_data_ranges()
+        left_range = self._display_scalar_range(data_ranges["shared"])
         if error_key is not None:
-            left_range = self._safe_scalar_range(left_min, left_max)
-            right_range = self._safe_scalar_range(rfield["vmin"], rfield["vmax"], nonnegative=True)
-            self._install_independent_lookup_tables(
-                left_range,
-                right_range,
-                v_left_source,
-                v_right_source,
-            )
+            right_range = self._display_scalar_range(data_ranges["error"], "error", nonnegative=True)
+            self._install_independent_lookup_tables(left_range, right_range)
             self._update_wire_color_for_current_view(
                 v_left,
                 v_right,
@@ -7035,26 +7252,13 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
                 left_range,
                 right_range,
             )
-        elif have_right:
-            right_min, right_max = rfield["vmin"], rfield["vmax"]
-            shared_min = min(left_min, right_min)
-            shared_max = max(left_max, right_max)
-        else:
-            shared_min, shared_max = left_min, left_max
+        elif not have_right:
             self._set_dataset_point_scalars(self.grid_r, None)
             self._set_dataset_point_scalars(self.cap_grid_r, None)
 
         if error_key is None:
-            shared_min, shared_max = self._safe_scalar_range(shared_min, shared_max)
-            self.mapper_l.SetScalarRange(shared_min, shared_max)
-            self.mapper_r.SetScalarRange(shared_min, shared_max)
-            if self.hotspot_filter_enabled:
-                filter_threshold = self._current_filter_threshold(
-                    v_left_source, v_right_source if have_right else None
-                )
-                self._apply_hotspot_lookup_tables(shared_min, shared_max, filter_threshold)
-            else:
-                self._apply_opaque_lookup_tables(shared_min, shared_max)
+            shared_min, shared_max = left_range
+            self._apply_opaque_lookup_tables(shared_min, shared_max)
             self._update_wire_color_for_current_view(
                 v_left,
                 v_right if have_right else None,
@@ -7063,6 +7267,18 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
                 (shared_min, shared_max),
                 (shared_min, shared_max) if have_right else None,
             )
+
+        left_threshold = right_threshold = None
+        if self.hotspot_filter_enabled:
+            if error_key is None:
+                left_threshold = right_threshold = self._current_filter_threshold(
+                    v_left_source, v_right_source if have_right else None
+                )
+            else:
+                left_threshold = self._current_filter_threshold(v_left_source)
+                right_threshold = self._current_filter_threshold(v_right_source)
+        self._apply_point_display_colors("l", left_threshold)
+        self._apply_point_display_colors("r", right_threshold)
 
         self.scalarbar_l.SetTitle(self.current_field)
         frame_text = field["frames"][self.current_frame] if "frames" in field else str(self.current_frame)

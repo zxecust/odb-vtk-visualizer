@@ -1229,6 +1229,16 @@ def calculate_error_metrics(reference, prediction, metric_keys):
     return results, reference.size, invalid_count, int(reference.size - np.count_nonzero(relative_mask))
 
 
+def _finite_range(values):
+    """只统计有限值，缺失节点不参与色标计算。"""
+    mask = np.isfinite(values)
+    if not mask.all():
+        values = values[mask]
+    if not values.size:
+        return None
+    return float(values.min()), float(values.max())
+
+
 class CsvLoadWorker(QtCore.QObject):
     progress = QtCore.pyqtSignal(int, str)
     finished = QtCore.pyqtSignal(object, object, bool)
@@ -1272,9 +1282,10 @@ class CsvLoadWorker(QtCore.QObject):
                 for row_start in range(0, len(data), rows_per_chunk):
                     check_cancel(lambda: self.cancel_requested)
                     block = data[row_start:row_start + rows_per_chunk]
-                    if np.any(~np.isnan(block)):
-                        minimum = min(minimum, float(np.nanmin(block)))
-                        maximum = max(maximum, float(np.nanmax(block)))
+                    bounds = _finite_range(block)
+                    if bounds is not None:
+                        minimum = min(minimum, bounds[0])
+                        maximum = max(maximum, bounds[1])
                     fraction = min(row_start + rows_per_chunk, len(data)) / len(data)
                     value = int((index + 0.8 + 0.19 * fraction) * 100 / total)
                     if value != last_progress:
@@ -1282,13 +1293,14 @@ class CsvLoadWorker(QtCore.QObject):
                                            f"正在统计 {filename} 的数值范围（{fraction:.0%}）")
                         last_progress = value
                 if minimum == np.inf and maximum == -np.inf:
-                    minimum = maximum = np.nan
+                    raise ValueError("物理场没有可显示的有限数值。")
                 results.append(
                     (
                         name,
                         {
                             "data": data,
                             "frames": frames,
+                            "source_path": os.path.abspath(path),
                             "vmin": minimum,
                             "vmax": maximum,
                         },
@@ -1403,7 +1415,7 @@ class ErrorFieldWorker(QtCore.QObject):
                         {
                             "data": data,
                             "frames": np.asarray(self.fom_field["frames"]),
-                            "vmin": 0.0,
+                            "vmin": float(np.min(finite)),
                             "vmax": float(np.max(finite)),
                             "error_type": error_type,
                             "fom_field": self.fom_name,
@@ -2122,10 +2134,11 @@ def make_mapper_actor_scalarbar(grid, lut, title):
     actor.GetProperty().SetColor(*DEFAULT_MESH_SURFACE_COLOR)
 
     scalar_bar = vtk.vtkScalarBarActor()
+    scalar_bar.VisibilityOff()
     scalar_bar.SetLookupTable(lut) 
     scalar_bar.SetTitle(title)
     scalar_bar.SetNumberOfLabels(12)
-    scalar_bar.SetLabelFormat("%.2e") 
+    scalar_bar.SetLabelFormat("%.3e")
     scalar_bar.SetMaximumWidthInPixels(140)
     scalar_bar.SetMaximumHeightInPixels(560)
     scalar_bar.SetPosition(0.02, 0.60) 
@@ -2219,42 +2232,46 @@ class ColorRangeDialog(QtWidgets.QDialog):
         self.setMinimumWidth(560)
         layout = QtWidgets.QVBoxLayout(self)
         note = QtWidgets.QLabel(
-            "自动范围使用全部帧的数据。FOM/ROM 共用范围；右侧误差云图独立设置。\n"
+            "FOM 和 ROM 共用色标，自动范围取两侧数据的联合极值。右侧误差云图独立设置。\n"
             "设置仅影响显示，不改变物理场、误差计算或热点判断。", self
         )
         note.setWordWrap(True)
         layout.addWidget(note)
         self.editors = {}
         tabs = QtWidgets.QTabWidget(self)
-        data_ranges = parent._current_color_data_ranges()
+        frame_ranges = parent._current_color_data_ranges("frame")
+        all_ranges = parent._current_color_data_ranges("all")
         for scope, title in (("shared", "FOM / ROM"), ("error", "右侧误差云图")):
             page = QtWidgets.QWidget(self)
             form = QtWidgets.QFormLayout(page)
-            data_range = data_ranges.get(scope)
-            form.addRow("数据范围（全部帧）：", QtWidgets.QLabel(
-                "当前无对应云图" if data_range is None else
-                f"{data_range[0]:.8g} ～ {data_range[1]:.8g}", page
-            ))
+            for label, ranges in (("当前帧数据范围：", frame_ranges), ("全部帧数据范围：", all_ranges)):
+                bounds = ranges.get(scope)
+                text = "暂无有效数据" if bounds is None else f"{bounds[0]:.8g} ～ {bounds[1]:.8g}"
+                form.addRow(label, QtWidgets.QLabel(text, page))
             settings = parent.color_range_settings[scope]
-            editors = {}
-            for bound, label, index in (("lower", "范围下限：", 0), ("upper", "范围上限：", 1)):
-                row = QtWidgets.QHBoxLayout()
-                mode = QtWidgets.QComboBox(page)
-                mode.addItems(["自动", "手动"])
-                value = settings[bound]
-                mode.setCurrentIndex(0 if value is None else 1)
+            range_mode = QtWidgets.QComboBox(page)
+            range_mode.addItem("当前帧自动范围", "frame")
+            range_mode.addItem("全部帧统一范围", "all")
+            range_mode.addItem("手动指定范围", "manual")
+            range_mode.setCurrentIndex(range_mode.findData(settings["mode"]))
+            form.addRow("色标模式：", range_mode)
+            editors = {"mode": range_mode}
+            defaults = (all_ranges.get(scope) if settings["mode"] == "all"
+                        else frame_ranges.get(scope) or all_ranges.get(scope))
+            for bound, label, index in (("lower", "手动下限：", 0), ("upper", "手动上限：", 1)):
                 editor = QtWidgets.QLineEdit(page)
-                default = (data_range or (0.0, 1.0))[index]
-                editor.setText(format(default if value is None else value, ".17g"))
-                editor.setPlaceholderText("支持科学计数法，例如 1.5e3")
-                editor.setEnabled(value is not None)
-                mode.currentIndexChanged.connect(
-                    lambda selected, target=editor: target.setEnabled(selected == 1)
+                value = settings[bound]
+                if settings["mode"] != "manual" and defaults is not None:
+                    value = defaults[index]
+                if value is not None:
+                    editor.setText(format(value, ".17g"))
+                editor.setPlaceholderText("留空则使用全部帧的对应极值")
+                editor.setEnabled(range_mode.currentData() == "manual")
+                range_mode.currentIndexChanged.connect(
+                    lambda _, target=editor, combo=range_mode: target.setEnabled(combo.currentData() == "manual")
                 )
-                row.addWidget(mode)
-                row.addWidget(editor, 1)
-                form.addRow(label, row)
-                editors[bound] = (mode, editor)
+                form.addRow(label, editor)
+                editors[bound] = editor
             for bound, label in (("above", "高于上限的颜色："), ("below", "低于下限的颜色：")):
                 row = QtWidgets.QHBoxLayout()
                 mode = QtWidgets.QComboBox(page)
@@ -2276,8 +2293,8 @@ class ColorRangeDialog(QtWidgets.QDialog):
             tabs.addTab(page, title)
         layout.addWidget(tabs)
         hint = QtWidgets.QLabel(
-            "可只手动设置一端。若自动端与手动端交叉，将仅调整自动端以保持有效范围。\n"
-            "手动范围和自定义颜色会保留到再次修改；切帧、播放和更换配色不会重置。", self
+            "手动模式下可留空一端，自动端参考全部帧的极值。\n"
+            "切帧和重新加载时保留所选模式及手动设置。恢复默认后使用当前帧自动范围。", self
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -2306,25 +2323,28 @@ class ColorRangeDialog(QtWidgets.QDialog):
 
     def _reset(self):
         for editors in self.editors.values():
-            for mode, _editor in editors.values():
-                mode.setCurrentIndex(0)
+            editors["mode"].setCurrentIndex(0)
+            for name in ("above", "below"):
+                editors[name][0].setCurrentIndex(0)
 
     def apply_settings(self):
         settings = {}
         try:
             for scope, editors in self.editors.items():
-                settings[scope] = {}
-                for name, (mode, editor) in editors.items():
-                    value = None
-                    if mode.currentIndex() == 1:
-                        if name in ("lower", "upper"):
+                mode = editors["mode"].currentData()
+                options = {"mode": mode, "lower": None, "upper": None}
+                if mode == "manual":
+                    for name in ("lower", "upper"):
+                        text = editors[name].text().strip()
+                        if text:
                             try:
-                                value = float(editor.text().strip())
+                                options[name] = float(text)
                             except ValueError:
                                 raise ValueError("请输入有效的手动上下限，可使用科学计数法，例如 1.5e3。")
-                        else:
-                            value = tuple(editor.property("range_color"))
-                    settings[scope][name] = value
+                for name in ("above", "below"):
+                    combo, button = editors[name]
+                    options[name] = tuple(button.property("range_color")) if combo.currentIndex() else None
+                settings[scope] = options
             self.owner.set_color_range_settings(settings)
         except ValueError as exc:
             QtWidgets.QMessageBox.warning(self, "色标范围无效", str(exc))
@@ -4313,7 +4333,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         self.background_style = "abaqus"
         self.colormap_style = "rainbow"
         self.color_range_settings = {
-            scope: {"lower": None, "upper": None, "below": None, "above": None}
+            scope: {"mode": "frame", "lower": None, "upper": None, "below": None, "above": None}
             for scope in ("shared", "error")
         }
         self.grid_display_mode = "full"
@@ -5162,10 +5182,8 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         if selected_right in self.error_fields:
             candidate = self.error_fields[selected_right].get("rom_field")
             rom_name = candidate if candidate in self.rom_fields else None
-        elif self.current_field in self.rom_fields:
-            rom_name = self.current_field
-        elif self.rom_current_field in self.rom_fields:
-            rom_name = self.rom_current_field
+        elif selected_right in self.rom_fields:
+            rom_name = selected_right
         else:
             rom_name = None
         return fom_name, rom_name
@@ -5191,16 +5209,14 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
             if index >= 0:
                 self.combo_right.removeItem(index)
         if selected_right in invalid_names:
-            fallback_rom = selected_error_rom
-            if fallback_rom in self.rom_fields:
+            fallback_rom = (selected_error_rom if selected_error_rom in self.rom_fields
+                            else next(iter(self.rom_fields), ""))
+            if fallback_rom:
                 self.combo_right.setCurrentText(fallback_rom)
                 self.rom_current_field = fallback_rom
-            elif self.rom_fields:
-                fallback_rom = next(iter(self.rom_fields))
-                self.combo_right.setCurrentText(fallback_rom)
-                self.rom_current_field = fallback_rom
+                self.combo_right.setToolTip(self.rom_fields[fallback_rom].get("source_path", ""))
+            self.error_current_field = ""
         self.combo_right.blockSignals(False)
-        self.error_current_field = ""
         if self.error_field_dialog is not None:
             self.error_field_dialog.refresh_fields()
         return invalid_names
@@ -5390,8 +5406,9 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
                     note_text += f"，截断 {clipped_count} 个超过 100% 的值"
                 notes.append(note_text)
             if generated_names:
-                self.combo_left.setCurrentText(fom_name)
-                self.combo_right.setCurrentText(generated_names[-1])
+                with QtCore.QSignalBlocker(self.combo_right):
+                    self.combo_right.setCurrentText(generated_names[-1])
+                self.on_right_field_changed(generated_names[-1])
             if cancelled:
                 message = f"任务已取消；已完成 {len(generated_names)} 个误差场。"
             elif generated_names:
@@ -5551,7 +5568,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
 
         selected_right = self.combo_right.currentText()
         error_key = selected_right if selected_right in self.error_fields else None
-        rom_key = self.current_field if self.current_field in self.rom_fields else self.rom_current_field
+        rom_key = selected_right
         right_values = None
         right_frame = None
         right_model_label = "ROM"
@@ -5668,26 +5685,38 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         dialog.exec_()
         dialog.deleteLater()
 
-    def _current_color_data_ranges(self):
-        """原始全帧数据范围；显示设置不得写回物理场元数据。"""
+    def _current_color_data_ranges(self, mode=None):
+        """按实际显示的物理场取值，全部帧模式复用加载时统计的极值。"""
+        def bounds(source, scope):
+            if (mode or self.color_range_settings[scope]["mode"]) == "frame":
+                # 与右侧渲染一致，较短的 ROM 到末帧后保持末帧。
+                index = min(self.current_frame, len(source["data"]) - 1)
+                return _finite_range(source["data"][index])
+            return source["vmin"], source["vmax"]
+
         field = self.fields.get(self.current_field)
         if field is None:
             return {}
-        left_range = (field["vmin"], field["vmax"])
+        shared = bounds(field, "shared")
         selected = self.combo_right.currentText()
         if selected in self.error_fields:
-            error = self.error_fields[selected]
-            return {"shared": left_range, "error": (error["vmin"], error["vmax"])}
-        rom_key = self.current_field if self.current_field in self.rom_fields else self.rom_current_field
-        right = self.rom_fields.get(rom_key)
-        if right is not None:
-            left_range = (min(left_range[0], right["vmin"]), max(left_range[1], right["vmax"]))
-        return {"shared": left_range}
+            return {"shared": shared, "error": bounds(self.error_fields[selected], "error")}
+        if selected in self.rom_fields:
+            right = bounds(self.rom_fields[selected], "shared")
+            if shared is None:
+                shared = right
+            elif right is not None:
+                shared = (min(shared[0], right[0]), max(shared[1], right[1]))
+        return {"shared": shared}
 
     def set_color_range_settings(self, settings):
         for scope in ("shared", "error"):
             options = settings[scope]
             lower, upper = options["lower"], options["upper"]
+            if options["mode"] not in ("frame", "all", "manual"):
+                raise ValueError("请选择有效的色标模式。")
+            if options["mode"] == "manual" and lower is None and upper is None:
+                raise ValueError("手动模式至少需要填写范围下限或上限。")
             if any(value is not None and not np.isfinite(value) for value in (lower, upper)):
                 raise ValueError("手动上下限必须是有限数值，不能使用 NaN 或无穷大。")
             if lower is not None and upper is not None and lower >= upper:
@@ -5701,9 +5730,12 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
 
     def _display_scalar_range(self, data_range, scope="shared", nonnegative=False):
         options = self.color_range_settings[scope]
-        lower, upper = options["lower"], options["upper"]
-        if lower is None and upper is None:
+        if data_range is None:
+            # 当前帧全部缺失时隐藏色标，仅为 VTK 提供有效的内部范围。
+            return 0.0, 1.0
+        if options["mode"] != "manual":
             return self._safe_scalar_range(*data_range, nonnegative=nonnegative)
+        lower, upper = options["lower"], options["upper"]
         scalar_min = float(data_range[0] if lower is None else lower)
         scalar_max = float(data_range[1] if upper is None else upper)
         # 单端手动值可落在全部数据之外；只扩展自动端，始终保留手动值。
@@ -5767,7 +5799,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
     @staticmethod
     def _safe_scalar_range(scalar_min, scalar_max, nonnegative=False):
         scalar_min, scalar_max = float(scalar_min), float(scalar_max)
-        if scalar_max - scalar_min < 1.0e-12:
+        if scalar_max == scalar_min:
             eps = 1.0e-6 if abs(scalar_max) < 1.0e-6 else abs(scalar_max) * 1.0e-6
             if nonnegative:
                 return 0.0, max(scalar_max + eps, eps)
@@ -6747,6 +6779,8 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         self.original_field_data.clear()
         self.combo_left.clear()
         self.combo_right.clear()
+        self.combo_left.setToolTip("")
+        self.combo_right.setToolTip("")
         self.current_field = ""
         self.rom_current_field = ""
         self.error_current_field = ""
@@ -6886,6 +6920,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         for combo in (self.combo_left, self.combo_right):
             combo.blockSignals(True)
             combo.clear()
+            combo.setToolTip("")
             combo.blockSignals(False)
 
         self.slider.blockSignals(True)
@@ -6915,8 +6950,10 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
                 mapper.Modified()
         if hasattr(self, "scalarbar_l"):
             self.scalarbar_l.SetTitle("FOM")
+            self.scalarbar_l.VisibilityOff()
         if hasattr(self, "scalarbar_r"):
             self.scalarbar_r.SetTitle("ROM")
+            self.scalarbar_r.VisibilityOff()
         self._update_wire_color_for_current_view()
 
         self.clear_extreme_markers()
@@ -6992,24 +7029,37 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
             combo = self.combo_left if side == "left" else self.combo_right
             loaded_names = []
             overwritten_names = set()
-            for name, field_data in results:
-                model_name = "FOM" if side == "left" else "ROM"
-                if name in target:
-                    overwritten_names.add(name)
-                self.original_field_data.pop((model_name, name), None)
-                target[name] = field_data
-                if combo.findText(name) < 0:
-                    combo.addItem(name)
-                loaded_names.append(name)
+            # 添加首项也会触发切换信号，整批写入后再统一刷新一次。
+            with QtCore.QSignalBlocker(combo):
+                for name, field_data in results:
+                    if name in target:
+                        overwritten_names.add(name)
+                    self.original_field_data.pop((side_label, name), None)
+                    target[name] = field_data
+                    index = combo.findText(name)
+                    if index < 0:
+                        combo.addItem(name)
+                        index = combo.count() - 1
+                    combo.setItemData(index, field_data["source_path"], QtCore.Qt.ToolTipRole)
+                    loaded_names.append(name)
             if overwritten_names:
                 self._invalidate_dependent_error_fields(
                     overwritten_names if side == "left" else set(),
                     overwritten_names if side == "right" else set(),
                 )
-            if side == "left" and self.current_field == "" and loaded_names:
-                combo.setCurrentText(loaded_names[0])
-            elif side == "right" and self.rom_current_field == "" and loaded_names:
-                combo.setCurrentText(loaded_names[0])
+            if loaded_names:
+                # 同名覆盖不会发出 currentTextChanged，必须主动同步滑块、云图和色标。
+                name = combo.currentText()
+                if name not in loaded_names:
+                    name = loaded_names[0]
+                if side == "right" and self.current_field in loaded_names:
+                    name = self.current_field
+                with QtCore.QSignalBlocker(combo):
+                    combo.setCurrentText(name)
+                if side == "left":
+                    self.on_left_field_changed(name)
+                else:
+                    self.on_right_field_changed(name)
             self._refresh_analysis_field_choices()
             if loaded_names and self.global_consistency_dialog is not None:
                 self.global_consistency_dialog.result_table.setRowCount(0)
@@ -7037,16 +7087,15 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
     def on_left_field_changed(self, name):
         if not name or name not in self.fields:
             return
+        changed = name != self.current_field
         self.current_field = name
+        self.combo_left.setToolTip(self.fields[name].get("source_path", ""))
 
         n_frames = self.fields[name]["data"].shape[0]
-        self.current_frame = 0
-
-        self.slider.blockSignals(True)
-        self.slider.setMinimum(0)
-        self.slider.setMaximum(max(0, n_frames - 1))
-        self.slider.setValue(0)
-        self.slider.blockSignals(False)
+        self.current_frame = 0 if changed else min(self.current_frame, n_frames - 1)
+        with QtCore.QSignalBlocker(self.slider):
+            self.slider.setRange(0, n_frames - 1)
+            self.slider.setValue(self.current_frame)
 
         self.set_controls_enabled(True)
 
@@ -7054,6 +7103,9 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
             return
 
         selected_right = self.combo_right.currentText()
+        if changed and name in self.rom_fields and selected_right != name:
+            self.combo_right.setCurrentText(name)
+            return
         if (
             selected_right in self.error_fields
             and self.error_fields[selected_right]["fom_field"] != name
@@ -7072,6 +7124,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         if not name:
             return
         if name in self.error_fields:
+            self.combo_right.setToolTip(name)
             self.error_current_field = name
             error_field = self.error_fields[name]
             fom_field = error_field["fom_field"]
@@ -7081,17 +7134,8 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
                     self.combo_left.setCurrentText(fom_field)
                 finally:
                     self._switching_error_field = False
-            current_values = np.asarray(error_field["data"][self.current_frame], dtype=float)
-            if not np.any(np.isfinite(current_values)):
-                valid_frames = np.flatnonzero(
-                    np.any(np.isfinite(error_field["data"]), axis=1)
-                )
-                if valid_frames.size:
-                    self.current_frame = int(valid_frames[0])
-                    self.slider.blockSignals(True)
-                    self.slider.setValue(self.current_frame)
-                    self.slider.blockSignals(False)
         elif name in self.rom_fields:
+            self.combo_right.setToolTip(self.rom_fields[name].get("source_path", ""))
             self.rom_current_field = name
             self.error_current_field = ""
         else:
@@ -7178,7 +7222,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         selected_right = self.combo_right.currentText()
         error_key = selected_right if selected_right in self.error_fields else None
         if error_key is not None:
-            error_data = np.asarray(self.error_fields[error_key]["data"], dtype=float)
+            error_data = self.error_fields[error_key]["data"]
             current_has_data = np.any(np.isfinite(error_data[self.current_frame]))
             if not current_has_data:
                 valid_frames = np.flatnonzero(np.any(np.isfinite(error_data), axis=1))
@@ -7198,11 +7242,7 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         self._set_dataset_point_scalars(self.cap_grid_l, scalars_l)
         self.scalarbar_l.SetTitle(self.current_field)
 
-        rom_key = None
-        if error_key is None and self.current_field in self.rom_fields:
-            rom_key = self.current_field
-        elif error_key is None and self.rom_current_field in self.rom_fields:
-            rom_key = self.rom_current_field
+        rom_key = selected_right if selected_right in self.rom_fields else None
 
         have_right = False
         v_right_source = None
@@ -7240,6 +7280,9 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
             self.scalarbar_r.SetTitle("ROM")
 
         data_ranges = self._current_color_data_ranges()
+        self.scalarbar_l.SetVisibility(data_ranges["shared"] is not None)
+        right_scope = "error" if error_key is not None else "shared"
+        self.scalarbar_r.SetVisibility(have_right and data_ranges[right_scope] is not None)
         left_range = self._display_scalar_range(data_ranges["shared"])
         if error_key is not None:
             right_range = self._display_scalar_range(data_ranges["error"], "error", nonnegative=True)

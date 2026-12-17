@@ -14,29 +14,11 @@ from datetime import datetime
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from script.ui_display import configure_high_dpi, install_application_fonts
+
 ROOT = Path(__file__).resolve().parent
 BACKEND = ROOT / "script" / "odb_export_backend.py"
 EVENT_PREFIX = "ODB_EXPORT_EVENT "
-
-
-def install_application_fonts(app):
-    """Match the visualizer's font family, weight and default point size."""
-    families = []
-    medium_family = None
-    for filename in ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Medium.otf",
-                     "NotoSansCJKsc-Bold.otf"):
-        font_id = QtGui.QFontDatabase.addApplicationFont(str(ROOT / "assets" / "fonts" / filename))
-        if font_id >= 0:
-            loaded = QtGui.QFontDatabase.applicationFontFamilies(font_id)
-            families.extend(loaded)
-            if loaded and filename == "NotoSansCJKsc-Medium.otf":
-                medium_family = loaded[0]
-    if families:
-        font = app.font()
-        font.setFamily(medium_family or families[0])
-        if medium_family:
-            font.setWeight(QtGui.QFont.Medium)
-        app.setFont(font)
 
 
 def discover_abaqus():
@@ -903,6 +885,7 @@ class ODBExporterWindow(QtWidgets.QMainWindow):
 def main():
     if sys.platform == "win32":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ODBVisualizer.ODBExporter")
+    configure_high_dpi()
     app = QtWidgets.QApplication(sys.argv)
     app.setWindowIcon(QtGui.QIcon(str(ROOT / "assets" / "abaqus.ico")))
     install_application_fonts(app)

@@ -17,6 +17,15 @@ from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 import time
 from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy
 
+from script.ui_display import FONT_DIR, configure_high_dpi, install_application_fonts
+
+
+class VTKView(QVTKRenderWindowInteractor):
+    def _getPixelRatio(self):
+        # 多屏下鼠标可能位于另一块屏幕，渲染和拾取都应使用视图自身的缩放比例。
+        return self.devicePixelRatioF()
+
+
 # 数值分析的实例范围选择
 class InstanceSelectionDialog(QtWidgets.QDialog):
     def __init__(self, objects, selected, parent=None):
@@ -539,50 +548,12 @@ ABAQUS_MESH_SURFACE_RGB = (0, 210, 210)
 ABAQUS_MESH_SURFACE_COLOR = tuple(channel / 255.0 for channel in ABAQUS_MESH_SURFACE_RGB)
 DEFAULT_MESH_SURFACE_COLOR = (0.86, 0.86, 0.86)
 RELATIVE_ERROR_DISPLAY_CAP = 1.0
-FONT_REGULAR_NAME = "NotoSansCJKsc-Regular.otf"
 FONT_MEDIUM_NAME = "NotoSansCJKsc-Medium.otf"
 FONT_BOLD_NAME = "NotoSansCJKsc-Bold.otf"
-_APPLICATION_FONT_IDS = []
-
-
-def _project_root():
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        if (parent / "data").is_dir():
-            return parent
-    if len(here.parents) > 2:
-        return here.parents[2]
-    return here.parents[1]
 
 
 def _font_path(filename):
-    return _project_root() / "assets" / "fonts" / filename
-
-
-def install_application_fonts(app):
-    """Load bundled fonts into Qt and apply the medium face application-wide."""
-    families = []
-    medium_family = None
-    for filename in (FONT_REGULAR_NAME, FONT_MEDIUM_NAME, FONT_BOLD_NAME):
-        path = _font_path(filename)
-        if not path.is_file():
-            continue
-        font_id = QtGui.QFontDatabase.addApplicationFont(str(path))
-        if font_id < 0:
-            continue
-        _APPLICATION_FONT_IDS.append(font_id)
-        loaded_families = QtGui.QFontDatabase.applicationFontFamilies(font_id)
-        if loaded_families:
-            families.extend(loaded_families)
-            if filename == FONT_MEDIUM_NAME:
-                medium_family = loaded_families[0]
-
-    if families:
-        font = app.font()
-        font.setFamily(medium_family or families[0])
-        if medium_family:
-            font.setWeight(QtGui.QFont.Medium)
-        app.setFont(font)
+    return FONT_DIR / filename
 
 
 def apply_vtk_font_file(text_property, filename):
@@ -4379,7 +4350,6 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         icon_path = str(Path(__file__).resolve().parent / "assets" / "vtk.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
-        self.resize(1650, 950)
 
         central = QtWidgets.QWidget()
         main_layout = QtWidgets.QVBoxLayout(central)
@@ -4684,8 +4654,8 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
         left_view_layout.setSpacing(2)
         right_view_layout.setSpacing(2)
 
-        self.vtk_left = QVTKRenderWindowInteractor(self.left_view_container)
-        self.vtk_right = QVTKRenderWindowInteractor(self.right_view_container)
+        self.vtk_left = VTKView(self.left_view_container)
+        self.vtk_right = VTKView(self.right_view_container)
         left_view_layout.addWidget(self.vtk_left, 1)
         right_view_layout.addWidget(self.vtk_right, 1)
         self.vtk_left.installEventFilter(self)
@@ -4702,6 +4672,10 @@ class VTKCompareWindow(QtWidgets.QMainWindow):
 
         self.setCentralWidget(central)
 
+        # 创建 VTK 原生窗口后再按所在屏幕的可用逻辑尺寸设置初始大小。
+        available = self.screen().availableGeometry()
+        self.resize(min(1650, max(1, available.width() - 40)),
+                    min(950, max(1, available.height() - 60)))
         self.set_controls_enabled(False)
 
         self._post_inited = False
@@ -7433,6 +7407,7 @@ if __name__ == "__main__":
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ODBVisualizer.VTKVisualizer")
+    configure_high_dpi()
     app = QtWidgets.QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "assets" / "vtk.ico")))
     install_application_fonts(app)
